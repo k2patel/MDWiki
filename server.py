@@ -148,6 +148,7 @@ class WikiState:
         self.ready = False
         self.last_error = ""
         self.last_built = 0.0
+        self.sitemap_entries: tuple[tuple[str, str], ...] = ()
 
     @property
     def admin_enabled(self) -> bool:
@@ -208,6 +209,7 @@ class WikiState:
                     "brand": _environment_brand(),
                 }
                 build(config)
+                sitemap_entries = self._sitemap_entries(docs_root)
 
                 old_site = self.site_root.parent / "mdwiki-site-old"
                 shutil.rmtree(old_site, ignore_errors=True)
@@ -215,6 +217,7 @@ class WikiState:
                     self.site_root.rename(old_site)
                 staged_site.rename(self.site_root)
                 shutil.rmtree(old_site, ignore_errors=True)
+                self.sitemap_entries = sitemap_entries
                 self.ready = True
                 self.last_error = ""
                 self.last_built = time.time()
@@ -225,6 +228,30 @@ class WikiState:
                 raise
             finally:
                 shutil.rmtree(work_root, ignore_errors=True)
+
+    @staticmethod
+    def _sitemap_entries(docs_root: Path) -> tuple[tuple[str, str], ...]:
+        entries: dict[str, float] = {}
+        for source in docs_root.rglob("*.md"):
+            relative = PurePosixPath(source.relative_to(docs_root).as_posix())
+            location = WikiState.page_location(relative)
+            entries[location] = max(entries.get(location, 0.0), source.stat().st_mtime)
+        return tuple(
+            (location, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(modified)))
+            for location, modified in sorted(entries.items())
+        )
+
+    def sitemap_xml(self, base_url: str) -> bytes:
+        base_url = base_url.rstrip("/")
+        entries = "".join(
+            f"  <url><loc>{html.escape(base_url + path, quote=False)}</loc><lastmod>{modified}</lastmod></url>\n"
+            for path, modified in self.sitemap_entries
+        )
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            f"{entries}</urlset>\n"
+        ).encode("utf-8")
 
     def watch(self) -> None:
         signature = self.content_signature()
@@ -401,6 +428,9 @@ class WikiHandler(SimpleHTTPRequestHandler):
         if path == "/healthz":
             self._health(head_only=False)
             return
+        if path == "/sitemap.xml":
+            self._sitemap(head_only=False)
+            return
         if path == "/api/pages":
             self._list_pages()
             return
@@ -418,8 +448,12 @@ class WikiHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_HEAD(self) -> None:  # noqa: N802 - stdlib handler API
-        if urlsplit(self.path).path == "/healthz":
+        path = urlsplit(self.path).path
+        if path == "/healthz":
             self._health(head_only=True)
+            return
+        if path == "/sitemap.xml":
+            self._sitemap(head_only=True)
             return
         if self._legacy_response():
             return
@@ -462,6 +496,39 @@ class WikiHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def _sitemap(self, head_only: bool) -> None:
+        if not self.state or not self.state.ready:
+            self.send_error(503, "Sitemap is not ready")
+            return
+        configured_url = os.environ.get("MDWIKI_SITE_URL", "").strip()
+        if configured_url:
+            parsed_url = urlsplit(configured_url)
+            if (
+                parsed_url.scheme not in {"http", "https"}
+                or not parsed_url.netloc
+                or parsed_url.query
+                or parsed_url.fragment
+            ):
+                self.send_error(500, "MDWIKI_SITE_URL must be an absolute HTTP(S) URL")
+                return
+            base_url = configured_url.rstrip("/")
+        else:
+            host = self.headers.get("Host", "").strip()
+            if not host or any(character in host for character in "\r\n/\\"):
+                self.send_error(400, "A valid Host header is required")
+                return
+            forwarded_proto = self.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
+            scheme = forwarded_proto if forwarded_proto in {"http", "https"} else "http"
+            base_url = f"{scheme}://{host}"
+        body = self.state.sitemap_xml(base_url)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=300")
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
