@@ -89,6 +89,7 @@ jobs:
           CONTAINER_TOKEN: ${{ secrets.CONTAINER_TOKEN }}
           CONTENT_STORAGE_CLASS: ${{ vars.CONTENT_STORAGE_CLASS }}
           CONTENT_STORAGE_SIZE: ${{ vars.CONTENT_STORAGE_SIZE }}
+          MDWIKI_SITE_URL: ${{ vars.MDWIKI_SITE_URL }}
           MDWIKI_SITE_NAME: ${{ vars.MDWIKI_SITE_NAME }}
           MDWIKI_ADMIN_USER: ${{ vars.MDWIKI_ADMIN_USER }}
           MDWIKI_ADMIN_PASSWORD: ${{ secrets.MDWIKI_ADMIN_PASSWORD }}

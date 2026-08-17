@@ -38,6 +38,62 @@ class ServerTests(unittest.TestCase):
             handler.path = "/"
             self.assertEqual(Path(handler.translate_path("/")), root)
 
+    def test_sitemap_is_served_from_the_published_page_index(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            content_root, site_root = root / "content", root / "site"
+            (content_root / "guides").mkdir(parents=True)
+            site_root.mkdir()
+            (content_root / "index.md").write_text("# Home\n", encoding="utf-8")
+            (content_root / "guides" / "ssh.md").write_text("# SSH\n", encoding="utf-8")
+            state = WikiState(content_root, site_root, root / "mkdocs.yml")
+            state.sitemap_entries = state._sitemap_entries(content_root)
+            state.ready = True
+            server = create_server(site_root, 0, state)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                request = Request(
+                    f"http://127.0.0.1:{server.server_port}/sitemap.xml",
+                    headers={"Host": "wiki.example.com", "X-Forwarded-Proto": "https"},
+                )
+                with urlopen(request, timeout=3) as response:
+                    body = response.read().decode()
+                    self.assertEqual(response.headers.get_content_type(), "application/xml")
+                self.assertIn("<loc>https://wiki.example.com/</loc>", body)
+                self.assertIn("<loc>https://wiki.example.com/guides/ssh/</loc>", body)
+                self.assertIn("<lastmod>", body)
+                self.assertEqual(body.count("<url>"), 2)
+
+                (content_root / "new_page.md").write_text("# New\n", encoding="utf-8")
+                state.sitemap_entries = state._sitemap_entries(content_root)
+                with urlopen(request, timeout=3) as response:
+                    updated_body = response.read().decode()
+                self.assertIn("<loc>https://wiki.example.com/new_page/</loc>", updated_body)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+
+    def test_rebuild_refreshes_sitemap_paths(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            content_root = root / "content"
+            content_root.mkdir()
+            (content_root / "index.md").write_text("# Home\n", encoding="utf-8")
+            state = WikiState(content_root, root / "site", root / "mkdocs.yml")
+
+            with (
+                patch("mkdocs.config.load_config", side_effect=lambda **kwargs: {}),
+                patch("mkdocs.commands.build.build"),
+            ):
+                state.rebuild()
+                self.assertEqual([path for path, _ in state.sitemap_entries], ["/"])
+                (content_root / "new_page.md").write_text("# New\n", encoding="utf-8")
+                state.rebuild()
+
+            self.assertEqual([path for path, _ in state.sitemap_entries], ["/", "/new_page/"])
+
     def test_legacy_and_clean_page_urls(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
